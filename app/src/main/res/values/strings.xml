@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Shred</string>
+    <string name="app_subtitle">Liquid Glass Storage &amp; Recovery</string>
+    <string name="developer_credit">Developed by Charfeddine Ka</string>
+    <string name="optics_lab">Optics Lab</string>
+    <string name="optics_lab_subtitle">Real-Time AGSL Shader &amp; Refraction Controls</string>
+    <string name="reset_optics">Reset Defaults</string>
+    <string name="grant_storage_access">Grant All-Files Access</string>
+    <string name="storage_access_granted">Full Storage Access Active</string>
+    <string name="storage_access_required">All-Files Access Required</string>
+    <string name="storage_access_rationale">Shred requires MANAGE_EXTERNAL_STORAGE to shred .thumbnails, sweep hidden junk, and carve recoverable photos from raw sectors and trash directories.</string>
+    <string name="military_shred_label">Military Shred (Zero-Fill 0x00)</string>
+    <string name="scan_all_action">Pulse Scan</string>
+    <string name="about_title">About Shred</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "Shred",
+  "description": "Offline-first storage shredder, cache sweeper, and deep photo recovery suite powered by an interactive AGSL Liquid Glass optics engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

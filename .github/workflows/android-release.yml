@@ -1,0 +1,159 @@
+name: Android Release Build
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    name: Auto-Bump, Sign & Publish Latest Shred APK
+    runs-on: ubuntu-latest
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Auto-increment versionCode & versionName (1.x.x)
+        id: version
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          GRADLE_FILE="app/build.gradle.kts"
+          CUR_CODE=$(grep -m1 -E 'versionCode\s*=' "$GRADLE_FILE" | sed -E 's/[^0-9]//g')
+          CUR_NAME=$(grep -m1 -E 'versionName\s*=' "$GRADLE_FILE" | sed -E 's/.*versionName\s*=\s*"([^"]+)".*/\1/')
+          APP_NAME=$(grep -m1 'name="app_name"' app/src/main/res/values/strings.xml | sed -E 's/.*>([^<]+)<.*/\1/' | tr -d '[:space:]')
+
+          CUR_CODE=${CUR_CODE:-1}
+          CUR_NAME=${CUR_NAME:-1.0.0}
+          APP_NAME=${APP_NAME:-Shred}
+
+          # Normalize CUR_NAME to 1.x.x
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$CUR_NAME"
+          MAJOR=${MAJOR:-1}
+          MINOR=${MINOR:-0}
+          PATCH=${PATCH:-0}
+
+          # Ensure patch also stays ahead of any existing release tag (v1.x.x)
+          LATEST_TAG=$(gh release list --limit 20 --json tagName --jq '.[].tagName' 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)
+          if [ -n "$LATEST_TAG" ]; then
+            IFS='.' read -r T_MAJ T_MIN T_PAT <<< "${LATEST_TAG#v}"
+            if [ "${T_MAJ:-0}" -eq "$MAJOR" ] && [ "${T_MIN:-0}" -eq "$MINOR" ] && [ "${T_PAT:-0}" -ge "$PATCH" ]; then
+              PATCH="$T_PAT"
+            fi
+          fi
+
+          NEW_CODE=$((CUR_CODE + 1))
+          NEW_PATCH=$((PATCH + 1))
+          NEW_NAME="${MAJOR}.${MINOR}.${NEW_PATCH}"
+          NEW_TAG="v${NEW_NAME}"
+          APK_FILENAME="${APP_NAME}.v${NEW_NAME}.apk"
+
+          sed -i -E "s/(versionCode\s*=\s*)[0-9]+/\1${NEW_CODE}/" "$GRADLE_FILE"
+          sed -i -E "s/(versionName\s*=\s*)\"[^\"]+\"/\1\"${NEW_NAME}\"/" "$GRADLE_FILE"
+
+          echo "Bumped version: versionCode=${NEW_CODE}, versionName=${NEW_NAME}, apk=${APK_FILENAME}"
+          echo "version_code=${NEW_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${NEW_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${NEW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Decode Release Keystore from Secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "ERROR: KEYSTORE_BASE64 secret is not configured."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | tr -d '\n' | base64 --decode > "${{ github.workspace }}/my-upload-key.jks"
+
+      - name: Grant execute permission for Gradle wrapper
+        run: chmod +x ./gradlew
+
+      - name: Build signed Release APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Rename Release APK to [app_name].v1.x.x.apk
+        id: artifact
+        run: |
+          INPUT_APK="app/build/outputs/apk/release/app-release.apk"
+          OUTPUT_APK="app/build/outputs/apk/release/${{ steps.version.outputs.apk_filename }}"
+          mv "$INPUT_APK" "$OUTPUT_APK"
+          echo "apk_path=${OUTPUT_APK}" >> "$GITHUB_OUTPUT"
+
+      - name: Commit bumped version back to main [skip ci]
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/build.gradle.kts
+          git commit -m "chore(release): bump version to ${{ steps.version.outputs.tag_name }} (${{ steps.version.outputs.version_code }}) [skip ci]" || true
+          git pull --rebase origin main || true
+          git push origin HEAD:main
+
+      - name: Publish latest GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: ${{ steps.version.outputs.tag_name }}
+          body: |
+            Automated signed release for **Shred** (`${{ steps.version.outputs.tag_name }}`, build `${{ steps.version.outputs.version_code }}`).
+            - Package ID: `com.aistudio.shred.kxmpzq`
+            - Signed with permanent release keystore (`upload` alias) for direct in-place updates without uninstalling.
+          files: ${{ steps.artifact.outputs.apk_path }}
+          draft: false
+          prerelease: false
+
+      - name: Delete old GitHub Releases and tags (keep latest only)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_TAG: ${{ steps.version.outputs.tag_name }}
+        run: |
+          for tag in $(gh release list --limit 100 --json tagName --jq '.[].tagName'); do
+            if [ "$tag" != "$KEEP_TAG" ]; then
+              echo "Deleting old release & tag: $tag"
+              gh release delete "$tag" --yes --cleanup-tag || true
+            fi
+          done
+
+      - name: Clean up previous Actions workflow runs (keep current run only)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          RUN_IDS=$(gh api "repos/${{ github.repository }}/actions/runs?per_page=100" --jq ".workflow_runs[] | select(.id != ${CURRENT_RUN_ID} and .status == \"completed\") | .id")
+          for run_id in $RUN_IDS; do
+            echo "Deleting old workflow run: $run_id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/runs/${run_id}" || true
+          done
+
+      - name: Clean up decoded Keystore
+        if: always()
+        run: rm -f "${{ github.workspace }}/my-upload-key.jks"
