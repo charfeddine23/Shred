@@ -35,6 +35,12 @@ jobs:
       - name: Configure Gradle caching
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache fallback debug keystore across runs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/fallback-keystore
+          key: shred-fallback-debug-keystore-v1
+
       - name: Auto-increment versionCode & versionName (1.x.x)
         id: version
         env:
@@ -77,7 +83,7 @@ jobs:
           echo "tag_name=${NEW_TAG}" >> "$GITHUB_OUTPUT"
           echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Prepare Signing Keystore (Release Secret or Repo Fallback)
+      - name: Prepare Signing Keystore (Release Secret or Cached Fallback)
         id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -89,15 +95,27 @@ jobs:
             echo "gradle_task=assembleRelease" >> "$GITHUB_OUTPUT"
             echo "source_apk=app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_OUTPUT"
             echo "signing_mode=Custom Release Keystore (upload)" >> "$GITHUB_OUTPUT"
-          elif [ -f "${{ github.workspace }}/debug.keystore.base64" ]; then
-            echo "::warning::KEYSTORE_BASE64/STORE_PASSWORD/KEY_PASSWORD secrets not set; using fixed repository debug.keystore for consistent signing."
-            tr -d '\n\r ' < "${{ github.workspace }}/debug.keystore.base64" | base64 --decode > "${{ github.workspace }}/debug.keystore"
+          else
+            echo "::warning::KEYSTORE_BASE64/STORE_PASSWORD/KEY_PASSWORD secrets not set; using persistent fallback debugConfig keystore."
+            mkdir -p "${{ runner.temp }}/fallback-keystore"
+            CACHED_KS="${{ runner.temp }}/fallback-keystore/debug.keystore"
+            if [ -f "${{ github.workspace }}/debug.keystore.base64" ]; then
+              tr -d '\n\r ' < "${{ github.workspace }}/debug.keystore.base64" | base64 --decode > "$CACHED_KS"
+            elif [ ! -f "$CACHED_KS" ]; then
+              keytool -genkeypair -noprompt \
+                -keystore "$CACHED_KS" \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+            cp "$CACHED_KS" "${{ github.workspace }}/debug.keystore"
             echo "gradle_task=assembleDebug" >> "$GITHUB_OUTPUT"
             echo "source_apk=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_OUTPUT"
-            echo "signing_mode=Fixed Repository Keystore (debugConfig)" >> "$GITHUB_OUTPUT"
-          else
-            echo "ERROR: Neither KEYSTORE_BASE64 secret nor debug.keystore.base64 was found."
-            exit 1
+            echo "signing_mode=Fallback Keystore (add KEYSTORE_BASE64 secret for permanent release signing)" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Grant execute permission for Gradle wrapper
@@ -138,7 +156,7 @@ jobs:
           body: |
             Automated signed build for **Shred** (`${{ steps.version.outputs.tag_name }}`, build `${{ steps.version.outputs.version_code }}`).
             - Package ID: `com.aistudio.shred.kxmpzq`
-            - Signing: `${{ steps.signing.outputs.signing_mode }}` (supports direct in-place updates over builds with the same key).
+            - Signing: `${{ steps.signing.outputs.signing_mode }}`
           files: ${{ steps.artifact.outputs.apk_path }}
           draft: false
           prerelease: false
@@ -166,6 +184,6 @@ jobs:
             gh api -X DELETE "repos/${{ github.repository }}/actions/runs/${run_id}" || true
           done
 
-      - name: Clean up temporary Keystore files
+      - name: Clean up workspace Keystore files
         if: always()
         run: rm -f "${{ github.workspace }}/my-upload-key.jks" "${{ github.workspace }}/debug.keystore"
