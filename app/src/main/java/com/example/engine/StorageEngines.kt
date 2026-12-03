@@ -1,13 +1,17 @@
 package com.example.engine
 
+import android.content.ContentResolver
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.os.storage.StorageManager
+import android.provider.DocumentsContract
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -25,7 +29,8 @@ import java.util.Locale
 data class DeviceStorageTelemetry(
     val totalBytes: Long = 0L,
     val availableBytes: Long = 0L,
-    val usedBytes: Long = 0L
+    val usedBytes: Long = 0L,
+    val mountedVolumesCount: Int = 1
 ) {
     val usedFraction: Float
         get() = if (totalBytes > 0L) (usedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
@@ -80,28 +85,35 @@ enum class RecoverableImageFormat(val extension: String, val mimeType: String) {
 enum class RecoverySourceType(val label: String) {
     SYSTEM_TRASH("System Trash"),
     APP_CACHE("App Cache"),
-    MAGIC_CARVED("Magic Bytes Carved")
+    MAGIC_CARVED("Magic Bytes Carved"),
+    STANDARD_STORAGE("Device Storage")
 }
 
 data class RecoverablePhoto(
-    val file: File,
+    val file: File?,
+    val contentUri: Uri? = null,
     val name: String,
     val path: String,
     val sizeBytes: Long,
     val lastModified: Long,
     val format: RecoverableImageFormat,
     val sourceType: RecoverySourceType
-)
+) {
+    val modelData: Any
+        get() = contentUri ?: file ?: path
+}
 
 sealed interface RecoveryScanEvent {
     data class Scanning(
         val scannedDirectories: Int,
+        val scannedFiles: Int,
         val currentPath: String,
         val discovered: List<RecoverablePhoto>
     ) : RecoveryScanEvent
 
     data class Completed(
         val scannedDirectories: Int,
+        val scannedFiles: Int,
         val discovered: List<RecoverablePhoto>
     ) : RecoveryScanEvent
 }
@@ -123,54 +135,229 @@ object StoragePaths {
         }
     }
 
+    /**
+     * Discovers EVERY readable storage root on the device without exception:
+     * primary internal storage, secondary SD cards, USB OTG drives, `/storage` mounts,
+     * `/mnt` mounts, and app-accessible external/data directories.
+     */
+    fun allStorageRoots(context: Context? = null): List<File> {
+        val candidates = mutableListOf<File>()
+
+        Environment.getExternalStorageDirectory()?.let { candidates.add(it) }
+        candidates.add(File("/storage/emulated/0"))
+        candidates.add(File("/sdcard"))
+
+        // Query StorageManager volumes (internal, SD card, USB OTG)
+        if (context != null) {
+            val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+            sm?.storageVolumes?.forEach { volume ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    volume.directory?.let { candidates.add(it) }
+                } else {
+                    try {
+                        val method = volume.javaClass.getMethod("getPathFile")
+                        (method.invoke(volume) as? File)?.let { candidates.add(it) }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            context.getExternalFilesDirs(null)?.filterNotNull()?.forEach { extDir ->
+                // Walk up from /Android/data/<pkg>/files if readable
+                extDir.parentFile?.parentFile?.parentFile?.parentFile?.let { candidates.add(it) }
+                candidates.add(extDir)
+            }
+            context.externalCacheDirs?.filterNotNull()?.forEach { candidates.add(it) }
+        }
+
+        // Enumerate /storage/* (SD cards, USB drives, multi-user emulated) and /mnt/*
+        listOf(File("/storage"), File("/mnt")).forEach { mountParent ->
+            try {
+                mountParent.listFiles()?.forEach { child ->
+                    val lower = child.name.lowercase(Locale.US)
+                    if (child.isDirectory && lower != "self") {
+                        if (lower == "emulated") {
+                            child.listFiles()?.forEach { userRoot ->
+                                if (userRoot.isDirectory) candidates.add(userRoot)
+                            }
+                        } else {
+                            candidates.add(child)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // Deduplicate by canonical path while keeping every readable root
+        val seenCanonical = HashSet<String>()
+        val result = mutableListOf<File>()
+        for (dir in candidates) {
+            try {
+                if (dir.exists() && dir.isDirectory && dir.canRead()) {
+                    val canonical = dir.canonicalPath
+                    if (seenCanonical.add(canonical)) {
+                        result.add(dir)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return result
+    }
+
     fun recoveredOutputDir(): File {
         val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
             ?: File(primaryExternalRoot(), "Pictures")
         return File(picturesDir, "Shred_Recovered")
     }
 
-    fun readStorageTelemetry(root: File = primaryExternalRoot()): DeviceStorageTelemetry {
-        return try {
-            val target = if (root.exists()) root else Environment.getDataDirectory()
-            val stat = StatFs(target.path)
-            val total = stat.totalBytes
-            val avail = stat.availableBytes
-            val used = (total - avail).coerceAtLeast(0L)
-            DeviceStorageTelemetry(totalBytes = total, availableBytes = avail, usedBytes = used)
+    fun readStorageTelemetry(context: Context? = null): DeviceStorageTelemetry {
+        val roots = allStorageRoots(context).ifEmpty { listOf(primaryExternalRoot()) }
+        var total = 0L
+        var avail = 0L
+        var counted = 0
+        for (root in roots) {
+            try {
+                val stat = StatFs(root.path)
+                total += stat.totalBytes
+                avail += stat.availableBytes
+                counted++
+            } catch (_: Exception) {
+            }
+        }
+        if (total == 0L) {
+            return try {
+                val stat = StatFs(Environment.getDataDirectory().path)
+                val t = stat.totalBytes
+                val a = stat.availableBytes
+                DeviceStorageTelemetry(t, a, (t - a).coerceAtLeast(0L), 1)
+            } catch (_: Exception) {
+                DeviceStorageTelemetry()
+            }
+        }
+        val used = (total - avail).coerceAtLeast(0L)
+        return DeviceStorageTelemetry(
+            totalBytes = total,
+            availableBytes = avail,
+            usedBytes = used,
+            mountedVolumesCount = counted.coerceAtLeast(1)
+        )
+    }
+}
+
+/**
+ * Helper to walk any user-granted SAF DocumentTree URI (such as Android/data, Android/obb,
+ * or external SD cards on Android 11+) using fast DocumentsContract cursor queries.
+ */
+internal data class SafDocumentEntry(
+    val treeUri: Uri,
+    val documentUri: Uri,
+    val name: String,
+    val sizeBytes: Long,
+    val lastModified: Long,
+    val mimeType: String
+)
+
+internal suspend fun walkSafTree(
+    resolver: ContentResolver,
+    treeUri: Uri,
+    onFile: suspend (SafDocumentEntry) -> Unit
+) {
+    val rootDocId = try {
+        DocumentsContract.getTreeDocumentId(treeUri)
+    } catch (_: Exception) {
+        return
+    }
+    val stack = ArrayDeque<String>()
+    val visitedIds = HashSet<String>()
+    stack.add(rootDocId)
+
+    val projection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+        DocumentsContract.Document.COLUMN_SIZE,
+        DocumentsContract.Document.COLUMN_LAST_MODIFIED
+    )
+
+    while (stack.isNotEmpty()) {
+        currentCoroutineContext().ensureActive()
+        val parentId = stack.removeFirst()
+        if (!visitedIds.add(parentId)) continue
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+        try {
+            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+
+                while (cursor.moveToNext()) {
+                    currentCoroutineContext().ensureActive()
+                    val docId = if (idIdx >= 0) cursor.getString(idIdx) else continue
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: "unknown" else "unknown"
+                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
+                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                    val mod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        stack.add(docId)
+                    } else {
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                        onFile(
+                            SafDocumentEntry(
+                                treeUri = treeUri,
+                                documentUri = docUri,
+                                name = name,
+                                sizeBytes = size,
+                                lastModified = mod,
+                                mimeType = mime
+                            )
+                        )
+                    }
+                }
+            }
         } catch (_: Exception) {
-            DeviceStorageTelemetry()
         }
     }
 }
 
 /**
- * Scans `/storage/emulated/0` for `.thumbnails`, `.thumbdata*`, and gallery cache directories,
- * and supports Military Shredding (full zero-fill `0x00` overwrite + `channel.force(true)` +
- * random rename + deletion).
+ * Recursively scans ALL storage volumes at unlimited depth (cycle-guarded via canonical paths)
+ * for `.thumbnails`, `.thumbdata*`, and gallery cache directories, and supports Military Shredding
+ * (full `0x00` overwrite + `channel.force(true)` + random rename + delete).
  */
 class SecureShredder(
-    private val rootProvider: () -> File = { StoragePaths.primaryExternalRoot() }
+    private val rootsProvider: () -> List<File> = { StoragePaths.allStorageRoots() }
 ) {
+
     private val random = SecureRandom()
     private val alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
 
     suspend fun scanThumbnailAndGalleryCaches(): List<ShreddableItem> = withContext(Dispatchers.IO) {
-        val root = rootProvider()
-        if (!root.exists() || !root.canRead()) return@withContext emptyList()
-
+        val roots = rootsProvider()
         val found = mutableListOf<ShreddableItem>()
-        val seenPaths = HashSet<String>()
+        val seenFilePaths = HashSet<String>()
+        val visitedDirs = HashSet<String>()
 
-        suspend fun walk(dir: File, inThumbnailZone: Boolean, depth: Int) {
+        suspend fun walk(dir: File, inThumbnailZone: Boolean) {
             currentCoroutineContext().ensureActive()
-            if (depth > 10 || !dir.isDirectory) return
-            val dirName = dir.name.lowercase(Locale.US)
-            if (dirName == "shred_recovered") return
+            if (!dir.isDirectory) return
+            val canonicalDir = try {
+                dir.canonicalPath
+            } catch (_: Exception) {
+                dir.absolutePath
+            }
+            if (!visitedDirs.add(canonicalDir)) return
 
+            val dirName = dir.name.lowercase(Locale.US)
             val isThumbFolder = inThumbnailZone ||
                 dirName == ".thumbnails" ||
                 dirName == ".thumbcache" ||
                 dirName == "thumbnails" ||
+                dirName == "thumb" ||
+                dirName == "thumbs" ||
                 dirName == "image_manager_disk_cache" ||
                 dirName == "picasso-cache"
 
@@ -184,13 +371,13 @@ class SecureShredder(
                 currentCoroutineContext().ensureActive()
                 val childNameLower = child.name.lowercase(Locale.US)
                 if (child.isDirectory) {
-                    walk(child, isThumbFolder, depth + 1)
+                    walk(child, isThumbFolder)
                 } else if (child.isFile) {
                     val isThumbData = childNameLower.startsWith(".thumbdata") ||
                         childNameLower.contains("thumbdata")
                     if (isThumbFolder || isThumbData) {
                         val abs = child.absolutePath
-                        if (seenPaths.add(abs)) {
+                        if (seenFilePaths.add(abs)) {
                             found.add(
                                 ShreddableItem(
                                     file = child,
@@ -206,7 +393,9 @@ class SecureShredder(
             }
         }
 
-        walk(root, inThumbnailZone = false, depth = 0)
+        for (root in roots) {
+            walk(root, inThumbnailZone = false)
+        }
         found.sortedByDescending { it.sizeBytes }
     }
 
@@ -264,7 +453,6 @@ class SecureShredder(
                 raf.channel.force(true)
             }
         } catch (_: Exception) {
-            // Fall through to rename/delete if file was locked or read-only
         }
 
         val parent = file.parentFile
@@ -314,23 +502,28 @@ class SecureShredder(
 }
 
 /**
- * Scans `.tmp`, `.log`, `.cache`, empty directories, and obsolete `.apk` installers,
- * and enumerates installed applications for one-tap system App Info cache management.
+ * Scans EVERY directory across ALL mounted storage roots (unlimited depth, zero folder exclusions)
+ * for `.tmp`, `.log`, `.cache`, empty directories, and obsolete `.apk` files, plus installed apps.
  */
 class StorageScannerEngine(
-    private val rootProvider: () -> File = { StoragePaths.primaryExternalRoot() }
+    private val rootsProvider: () -> List<File> = { StoragePaths.allStorageRoots() }
 ) {
+
     suspend fun scanJunkAndEmptyDirs(): List<JunkItem> = withContext(Dispatchers.IO) {
-        val root = rootProvider()
-        if (!root.exists() || !root.canRead()) return@withContext emptyList()
-
+        val roots = rootsProvider()
         val items = mutableListOf<JunkItem>()
+        val seenFiles = HashSet<String>()
+        val visitedDirs = HashSet<String>()
 
-        suspend fun walk(dir: File, depth: Int) {
+        suspend fun walk(dir: File, isRootLevel: Boolean) {
             currentCoroutineContext().ensureActive()
-            if (depth > 10 || !dir.isDirectory) return
-            val dirName = dir.name.lowercase(Locale.US)
-            if (dirName == "shred_recovered" || dirName == ".thumbnails") return
+            if (!dir.isDirectory) return
+            val canonicalDir = try {
+                dir.canonicalPath
+            } catch (_: Exception) {
+                dir.absolutePath
+            }
+            if (!visitedDirs.add(canonicalDir)) return
 
             val children = try {
                 dir.listFiles()
@@ -338,23 +531,25 @@ class StorageScannerEngine(
                 null
             } ?: return
 
-            if (children.isEmpty() && depth > 0 && !isProtectedDirectory(dir)) {
-                items.add(
-                    JunkItem(
-                        file = dir,
-                        name = dir.name,
-                        path = dir.absolutePath,
-                        sizeBytes = 0L,
-                        category = JunkCategory.EMPTY_DIR
+            if (children.isEmpty() && !isRootLevel && !isTopLevelSystemFolder(dir)) {
+                if (seenFiles.add(dir.absolutePath)) {
+                    items.add(
+                        JunkItem(
+                            file = dir,
+                            name = dir.name,
+                            path = dir.absolutePath,
+                            sizeBytes = 0L,
+                            category = JunkCategory.EMPTY_DIR
+                        )
                     )
-                )
+                }
                 return
             }
 
             for (child in children) {
                 currentCoroutineContext().ensureActive()
                 if (child.isDirectory) {
-                    walk(child, depth + 1)
+                    walk(child, isRootLevel = false)
                 } else if (child.isFile) {
                     val lower = child.name.lowercase(Locale.US)
                     val category = when {
@@ -364,7 +559,7 @@ class StorageScannerEngine(
                         lower.endsWith(".apk") -> JunkCategory.OBSOLETE_APK
                         else -> null
                     }
-                    if (category != null) {
+                    if (category != null && seenFiles.add(child.absolutePath)) {
                         items.add(
                             JunkItem(
                                 file = child,
@@ -379,7 +574,9 @@ class StorageScannerEngine(
             }
         }
 
-        walk(root, 0)
+        for (root in roots) {
+            walk(root, isRootLevel = true)
+        }
         items.sortedByDescending { it.sizeBytes }
     }
 
@@ -402,11 +599,8 @@ class StorageScannerEngine(
             pm.getInstalledApplications(flags)
         }
 
-        apps.mapNotNull { appInfo ->
-            val launchIntent = pm.getLaunchIntentForPackage(appInfo.packageName)
+        apps.map { appInfo ->
             val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-            if (isSystem && launchIntent == null) return@mapNotNull null
-
             val label = try {
                 pm.getApplicationLabel(appInfo).toString()
             } catch (_: Exception) {
@@ -439,7 +633,7 @@ class StorageScannerEngine(
         }.sortedWith(compareBy<InstalledAppInfo> { it.isSystemApp }.thenBy { it.appName.lowercase(Locale.US) })
     }
 
-    private fun isProtectedDirectory(dir: File): Boolean {
+    private fun isTopLevelSystemFolder(dir: File): Boolean {
         val lower = dir.name.lowercase(Locale.US)
         return lower in setOf(
             "android", "data", "obb", "dcim", "pictures", "download",
@@ -450,18 +644,20 @@ class StorageScannerEngine(
 }
 
 /**
- * Asynchronous Deep Photo Recovery engine:
- * - Scans hidden system trash (`.Trash`, `.trashed-*`, `.recycle`) and app caches
- * - Performs Magic Bytes Carving (`FF D8 FF` JPEG, `89 50 4E 47` PNG, `52 49 46 46` WEBP)
- *   on extensionless/hidden files larger than 15KB
- * - Supports batch restore to `/Pictures/Shred_Recovered` with MediaScanner registration.
+ * Exhaustive Deep Photo Recovery engine:
+ * - Walks EVERY readable storage root and granted SAF Document Tree without depth limits or folder exclusions
+ * - Inspects EVERY file on the phone (>= 12 bytes) using Magic Bytes Carving
+ *   (`FF D8 FF` JPEG, `89 50 4E 47` PNG, `52 49 46 46 ... WEBP` WEBP)
+ * - Classifies findings into System Trash, App Cache, Magic Bytes Carved, and Device Storage
+ * - Supports batch restore to `/Pictures/Shred_Recovered`.
  */
 class PhotoRecoveryEngine(
-    private val rootProvider: () -> File = { StoragePaths.primaryExternalRoot() },
+    private val rootsProvider: () -> List<File> = { StoragePaths.allStorageRoots() },
     private val outputDirProvider: () -> File = { StoragePaths.recoveredOutputDir() }
 ) {
+
     companion object {
-        const val MIN_CARVE_SIZE_BYTES = 15L * 1024L
+        const val MIN_HEADER_BYTES = 12L
 
         fun detectMagicBytesFormat(header: ByteArray, length: Int): RecoverableImageFormat? {
             if (length >= 3 &&
@@ -495,25 +691,29 @@ class PhotoRecoveryEngine(
         }
     }
 
-    fun scanRecoverablePhotos(): Flow<RecoveryScanEvent> = flow {
-        val root = rootProvider()
-        if (!root.exists() || !root.canRead()) {
-            emit(RecoveryScanEvent.Completed(0, emptyList()))
-            return@flow
-        }
-
+    fun scanRecoverablePhotos(
+        context: Context? = null,
+        safTreeUris: List<Uri> = emptyList()
+    ): Flow<RecoveryScanEvent> = flow {
+        val roots = rootsProvider()
         val discovered = mutableListOf<RecoverablePhoto>()
         val seenPaths = HashSet<String>()
+        val visitedDirs = HashSet<String>()
         val headerBuffer = ByteArray(16)
         var dirsScanned = 0
+        var filesScanned = 0
 
-        suspend fun walk(dir: File, inTrash: Boolean, inAppCache: Boolean, depth: Int) {
+        suspend fun walk(dir: File, inTrash: Boolean, inAppCache: Boolean) {
             currentCoroutineContext().ensureActive()
-            if (depth > 9 || !dir.isDirectory) return
+            if (!dir.isDirectory) return
+            val canonicalDir = try {
+                dir.canonicalPath
+            } catch (_: Exception) {
+                dir.absolutePath
+            }
+            if (!visitedDirs.add(canonicalDir)) return
 
             val dirName = dir.name.lowercase(Locale.US)
-            if (dirName == "shred_recovered") return
-
             dirsScanned++
             val nowInTrash = inTrash ||
                 dirName == ".trash" ||
@@ -524,15 +724,17 @@ class PhotoRecoveryEngine(
 
             val nowInCache = inAppCache ||
                 dirName == ".thumbnails" ||
+                dirName == ".thumbcache" ||
                 dirName == ".shared" ||
                 dirName == "cache" ||
                 dirName == "image_manager_disk_cache" ||
                 dirName.startsWith(".")
 
-            if (dirsScanned % 12 == 0) {
+            if (dirsScanned % 10 == 0) {
                 emit(
                     RecoveryScanEvent.Scanning(
                         scannedDirectories = dirsScanned,
+                        scannedFiles = filesScanned,
                         currentPath = dir.absolutePath,
                         discovered = discovered.toList()
                     )
@@ -548,40 +750,92 @@ class PhotoRecoveryEngine(
             for (child in children) {
                 currentCoroutineContext().ensureActive()
                 if (child.isDirectory) {
-                    walk(child, nowInTrash, nowInCache, depth + 1)
+                    walk(child, nowInTrash, nowInCache)
                 } else if (child.isFile) {
+                    filesScanned++
                     val fileSize = child.length()
-                    if (fileSize <= MIN_CARVE_SIZE_BYTES) continue
+                    if (fileSize < MIN_HEADER_BYTES) continue
 
-                    val nameLower = child.name.lowercase(Locale.US)
-                    val isTrashedFile = nowInTrash || nameLower.startsWith(".trashed-")
-                    val hasExtension = child.name.substringAfterLast('.', "")
-                        .takeIf { it.isNotEmpty() && child.name.contains('.') } != null
-                    val isHiddenOrExtensionless = !hasExtension ||
-                        child.name.startsWith(".") ||
-                        nameLower.endsWith(".tmp") ||
-                        nameLower.endsWith(".bin") ||
-                        nameLower.endsWith(".dat") ||
-                        nameLower.endsWith(".0")
+                    val detectedFormat = inspectMagicBytes(child, headerBuffer)
+                    if (detectedFormat != null) {
+                        val absPath = child.absolutePath
+                        if (seenPaths.add(absPath)) {
+                            val nameLower = child.name.lowercase(Locale.US)
+                            val isTrashedFile = nowInTrash || nameLower.startsWith(".trashed-")
+                            val hasStandardImageExt = nameLower.endsWith(".jpg") ||
+                                nameLower.endsWith(".jpeg") ||
+                                nameLower.endsWith(".png") ||
+                                nameLower.endsWith(".webp")
 
-                    if (isTrashedFile || nowInCache || isHiddenOrExtensionless) {
-                        val detectedFormat = inspectMagicBytes(child, headerBuffer)
-                        if (detectedFormat != null) {
-                            val absPath = child.absolutePath
-                            if (seenPaths.add(absPath)) {
+                            val sourceType = when {
+                                isTrashedFile -> RecoverySourceType.SYSTEM_TRASH
+                                !hasStandardImageExt || child.name.startsWith(".") -> RecoverySourceType.MAGIC_CARVED
+                                nowInCache -> RecoverySourceType.APP_CACHE
+                                else -> RecoverySourceType.STANDARD_STORAGE
+                            }
+                            discovered.add(
+                                RecoverablePhoto(
+                                    file = child,
+                                    name = child.name,
+                                    path = absPath,
+                                    sizeBytes = fileSize,
+                                    lastModified = child.lastModified(),
+                                    format = detectedFormat,
+                                    sourceType = sourceType
+                                )
+                            )
+                        }
+                    }
+
+                    if (filesScanned % 150 == 0) {
+                        emit(
+                            RecoveryScanEvent.Scanning(
+                                scannedDirectories = dirsScanned,
+                                scannedFiles = filesScanned,
+                                currentPath = child.absolutePath,
+                                discovered = discovered.toList()
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        for (root in roots) {
+            walk(root, inTrash = false, inAppCache = false)
+        }
+
+        // Also scan any user-granted SAF document trees (e.g. Android/data, Android/obb, SD cards)
+        if (context != null && safTreeUris.isNotEmpty()) {
+            val resolver = context.contentResolver
+            for (treeUri in safTreeUris) {
+                currentCoroutineContext().ensureActive()
+                walkSafTree(resolver, treeUri) { entry ->
+                    filesScanned++
+                    if (entry.sizeBytes >= MIN_HEADER_BYTES || entry.sizeBytes == 0L) {
+                        val format = inspectUriMagicBytes(resolver, entry.documentUri, headerBuffer)
+                        if (format != null) {
+                            val key = entry.documentUri.toString()
+                            if (seenPaths.add(key)) {
+                                val nameLower = entry.name.lowercase(Locale.US)
+                                val hasStdExt = nameLower.endsWith(".jpg") ||
+                                    nameLower.endsWith(".jpeg") ||
+                                    nameLower.endsWith(".png") ||
+                                    nameLower.endsWith(".webp")
                                 val sourceType = when {
-                                    isTrashedFile -> RecoverySourceType.SYSTEM_TRASH
-                                    !hasExtension || child.name.startsWith(".") -> RecoverySourceType.MAGIC_CARVED
+                                    nameLower.startsWith(".trashed-") -> RecoverySourceType.SYSTEM_TRASH
+                                    !hasStdExt || entry.name.startsWith(".") -> RecoverySourceType.MAGIC_CARVED
                                     else -> RecoverySourceType.APP_CACHE
                                 }
                                 discovered.add(
                                     RecoverablePhoto(
-                                        file = child,
-                                        name = child.name,
-                                        path = absPath,
-                                        sizeBytes = fileSize,
-                                        lastModified = child.lastModified(),
-                                        format = detectedFormat,
+                                        file = null,
+                                        contentUri = entry.documentUri,
+                                        name = entry.name,
+                                        path = key,
+                                        sizeBytes = entry.sizeBytes,
+                                        lastModified = entry.lastModified,
+                                        format = format,
                                         sourceType = sourceType
                                     )
                                 )
@@ -592,9 +846,8 @@ class PhotoRecoveryEngine(
             }
         }
 
-        walk(root, inTrash = false, inAppCache = false, depth = 0)
         val sorted = discovered.sortedByDescending { it.lastModified }
-        emit(RecoveryScanEvent.Completed(dirsScanned, sorted))
+        emit(RecoveryScanEvent.Completed(dirsScanned, filesScanned, sorted))
     }.flowOn(Dispatchers.IO)
 
     fun restorePhotos(
@@ -609,29 +862,40 @@ class PhotoRecoveryEngine(
         val total = photos.size
         var restored = 0
         val restoredPaths = mutableListOf<String>()
+        val resolver = context.contentResolver
 
         for (photo in photos) {
             currentCoroutineContext().ensureActive()
-            if (photo.file.exists() && photo.file.canRead()) {
-                val cleanBase = photo.name
-                    .removePrefix(".")
-                    .substringBeforeLast('.')
-                    .replace(Regex("[^A-Za-z0-9_-]"), "_")
-                    .take(28)
-                    .ifBlank { "carved" }
-                val destName = "shred_${cleanBase}_${System.currentTimeMillis()}_${restored}.${photo.format.extension}"
-                val destFile = File(outputDir, destName)
+            val cleanBase = photo.name
+                .removePrefix(".")
+                .substringBeforeLast('.')
+                .replace(Regex("[^A-Za-z0-9_-]"), "_")
+                .take(28)
+                .ifBlank { "carved" }
+            val destName = "shred_${cleanBase}_${System.currentTimeMillis()}_${restored}.${photo.format.extension}"
+            val destFile = File(outputDir, destName)
 
-                try {
+            try {
+                if (photo.file != null && photo.file.exists() && photo.file.canRead()) {
                     FileInputStream(photo.file).use { input ->
                         FileOutputStream(destFile).use { output ->
                             input.copyTo(output, bufferSize = 32 * 1024)
                         }
                     }
                     restoredPaths.add(destFile.absolutePath)
-                } catch (_: Exception) {
+                } else if (photo.contentUri != null) {
+                    resolver.openInputStream(photo.contentUri)?.use { input ->
+                        FileOutputStream(destFile).use { output ->
+                            input.copyTo(output, bufferSize = 32 * 1024)
+                        }
+                    }
+                    if (destFile.exists()) {
+                        restoredPaths.add(destFile.absolutePath)
+                    }
                 }
+            } catch (_: Exception) {
             }
+
             restored++
             emit(
                 RestoreProgress(
@@ -660,6 +924,21 @@ class PhotoRecoveryEngine(
         return try {
             FileInputStream(file).use { fis ->
                 val read = fis.read(buffer, 0, 12)
+                detectMagicBytesFormat(buffer, read)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun inspectUriMagicBytes(
+        resolver: ContentResolver,
+        uri: Uri,
+        buffer: ByteArray
+    ): RecoverableImageFormat? {
+        return try {
+            resolver.openInputStream(uri)?.use { input ->
+                val read = input.read(buffer, 0, 12)
                 detectMagicBytesFormat(buffer, read)
             }
         } catch (_: Exception) {

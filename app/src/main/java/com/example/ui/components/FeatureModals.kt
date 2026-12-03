@@ -13,6 +13,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +36,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -49,6 +51,8 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -85,6 +89,7 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.engine.InstalledAppInfo
 import com.example.engine.RecoverablePhoto
+import com.example.engine.RecoverySourceType
 import com.example.engine.RestoreProgress
 import com.example.engine.formatBytes
 import com.example.ui.glass.LiquidGlassState
@@ -347,7 +352,7 @@ fun PhotoRecoveryGallerySheet(
     restoreProgress: RestoreProgress?,
     glassState: LiquidGlassState,
     onToggleSelect: (String) -> Unit,
-    onSelectAll: (Boolean) -> Unit,
+    onSelectAll: (Boolean, List<String>?) -> Unit,
     onRestoreSelected: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -355,6 +360,12 @@ fun PhotoRecoveryGallerySheet(
         BackHandler(onBack = onDismiss)
     }
     val context = LocalContext.current
+    var activeFilter by remember { mutableStateOf<RecoverySourceType?>(null) }
+
+    val filteredPhotos = remember(photos, activeFilter) {
+        if (activeFilter == null) photos
+        else photos.filter { it.sourceType == activeFilter }
+    }
 
     AnimatedVisibility(
         visible = visible,
@@ -380,7 +391,7 @@ fun PhotoRecoveryGallerySheet(
                 modifier = Modifier
                     .widthIn(max = 640.dp)
                     .fillMaxWidth()
-                    .heightIn(max = 660.dp)
+                    .heightIn(max = 680.dp)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -407,26 +418,27 @@ fun PhotoRecoveryGallerySheet(
                             Spacer(modifier = Modifier.width(10.dp))
                             Column {
                                 Text(
-                                    text = "Carved & Trashed Photos",
+                                    text = "Full-Device Carved Photos",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = InkPrimary
                                 )
                                 Text(
-                                    text = "${photos.size} discovered · ${selectedPaths.size} selected",
+                                    text = "${filteredPhotos.size} shown (${photos.size} total) · ${selectedPaths.size} selected",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = WarningAmber
                                 )
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (photos.isNotEmpty()) {
-                                val allSelected = selectedPaths.size == photos.size
+                            if (filteredPhotos.isNotEmpty()) {
+                                val visiblePaths = remember(filteredPhotos) { filteredPhotos.map { it.path } }
+                                val allVisibleSelected = visiblePaths.all { it in selectedPaths }
                                 TextButton(
-                                    onClick = { onSelectAll(!allSelected) },
+                                    onClick = { onSelectAll(!allVisibleSelected, visiblePaths) },
                                     modifier = Modifier.testTag("recovery_select_all_button")
                                 ) {
                                     Text(
-                                        text = if (allSelected) "None" else "All",
+                                        text = if (allVisibleSelected) "None" else "All",
                                         color = ElectricCyan
                                     )
                                 }
@@ -446,10 +458,41 @@ fun PhotoRecoveryGallerySheet(
                         }
                     }
 
+                    // Source Filter Chips
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = activeFilter == null,
+                            onClick = { activeFilter = null },
+                            label = { Text("All (${photos.size})", style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = WarningAmber.copy(alpha = 0.28f),
+                                selectedLabelColor = InkPrimary
+                            )
+                        )
+                        RecoverySourceType.entries.forEach { source ->
+                            val count = photos.count { it.sourceType == source }
+                            FilterChip(
+                                selected = activeFilter == source,
+                                onClick = { activeFilter = if (activeFilter == source) null else source },
+                                label = { Text("${source.label} ($count)", style = MaterialTheme.typography.labelSmall) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = WarningAmber.copy(alpha = 0.28f),
+                                    selectedLabelColor = InkPrimary
+                                )
+                            )
+                        }
+                    }
+
                     HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    if (photos.isEmpty()) {
+                    if (filteredPhotos.isEmpty()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -457,7 +500,7 @@ fun PhotoRecoveryGallerySheet(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "No carved or hidden trashed photos detected.",
+                                text = "No photos in this category.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = InkMuted
                             )
@@ -472,7 +515,7 @@ fun PhotoRecoveryGallerySheet(
                                 .fillMaxWidth()
                                 .weight(1f, fill = false)
                         ) {
-                            items(photos, key = { it.path }) { photo ->
+                            items(filteredPhotos, key = { it.path }) { photo ->
                                 val isSelected = photo.path in selectedPaths
                                 Box(
                                     modifier = Modifier
@@ -489,7 +532,7 @@ fun PhotoRecoveryGallerySheet(
                                     AsyncImage(
                                         model = remember(photo.path) {
                                             ImageRequest.Builder(context)
-                                                .data(photo.file)
+                                                .data(photo.modelData)
                                                 .crossfade(true)
                                                 .build()
                                         },
@@ -659,7 +702,7 @@ fun AboutShredModal(
                         color = ElectricCyan
                     )
                     Text(
-                        text = "Built with native AGSL RuntimeShader optics, zero-fill sector shredding, junk sweeping, and magic-byte photo carving.",
+                        text = "Built with native AGSL RuntimeShader optics, zero-fill sector shredding, exhaustive multi-volume junk sweeping, and full-device magic-byte photo carving.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = InkSecondary
                     )

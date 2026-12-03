@@ -4,6 +4,7 @@ import com.example.engine.JunkCategory
 import com.example.engine.PhotoRecoveryEngine
 import com.example.engine.RecoverableImageFormat
 import com.example.engine.RecoveryScanEvent
+import com.example.engine.RecoverySourceType
 import com.example.engine.SecureShredder
 import com.example.engine.StorageScannerEngine
 import com.example.ui.glass.LiquidGlassState
@@ -35,14 +36,19 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `secure shredder scans and zero-fills thumbnail artifacts`() = runBlocking {
+    fun `secure shredder scans unlimited depth and zero-fills thumbnail artifacts`() = runBlocking {
         val root = createTempDirectory("shred_test_root").toFile()
         try {
-            val thumbsDir = File(root, "DCIM/.thumbnails").apply { mkdirs() }
+            // 13 levels deep to verify no arbitrary depth cap
+            var deepDir = root
+            repeat(13) { i ->
+                deepDir = File(deepDir, "lvl_$i")
+            }
+            val thumbsDir = File(deepDir, ".thumbnails").apply { mkdirs() }
             val thumbFile = File(thumbsDir, ".thumbdata4--12345")
             thumbFile.writeBytes(ByteArray(4096) { 0x5A })
 
-            val shredder = SecureShredder(rootProvider = { root })
+            val shredder = SecureShredder(rootsProvider = { listOf(root) })
             val scanned = shredder.scanThumbnailAndGalleryCaches()
             assertEquals(1, scanned.size)
             assertEquals(".thumbdata4--12345", scanned.first().name)
@@ -57,7 +63,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `storage scanner categorizes tmp log cache apk and empty dirs`() = runBlocking {
+    fun `storage scanner categorizes tmp log cache apk and empty dirs without folder skips`() = runBlocking {
         val root = createTempDirectory("scanner_test_root").toFile()
         try {
             File(root, "debug.log").writeText("trace")
@@ -66,7 +72,7 @@ class ExampleUnitTest {
             File(root, "old.apk").writeBytes(ByteArray(512))
             File(root, "unused_empty").mkdirs()
 
-            val scanner = StorageScannerEngine(rootProvider = { root })
+            val scanner = StorageScannerEngine(rootsProvider = { listOf(root) })
             val items = scanner.scanJunkAndEmptyDirs()
             val categories = items.map { it.category }.toSet()
 
@@ -81,7 +87,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `magic bytes carving detects JPEG PNG WEBP and ignores small files`() = runBlocking {
+    fun `magic bytes carving inspects every file regardless of folder or size`() = runBlocking {
         val jpegHeader = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
         val pngHeader = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
         val webpHeader = "RIFF\u0000\u0000\u0000\u0000WEBP".toByteArray(Charsets.US_ASCII)
@@ -100,15 +106,16 @@ class ExampleUnitTest {
             jpegHeader.copyInto(payload)
             hiddenFile.writeBytes(payload)
 
-            val smallFile = File(root, ".too_small")
-            smallFile.writeBytes(jpegHeader + ByteArray(500))
+            val smallNormalFile = File(root, "visible_small.jpg")
+            smallNormalFile.writeBytes(jpegHeader + ByteArray(500))
 
-            val engine = PhotoRecoveryEngine(rootProvider = { root }, outputDirProvider = { outDir })
+            val engine = PhotoRecoveryEngine(rootsProvider = { listOf(root) }, outputDirProvider = { outDir })
             val events = engine.scanRecoverablePhotos().toList()
             val completed = events.last() as RecoveryScanEvent.Completed
 
-            assertEquals(1, completed.discovered.size)
-            assertEquals(RecoverableImageFormat.JPEG, completed.discovered.first().format)
+            assertEquals(2, completed.discovered.size)
+            assertTrue(completed.discovered.any { it.sourceType == RecoverySourceType.MAGIC_CARVED })
+            assertTrue(completed.discovered.any { it.sourceType == RecoverySourceType.STANDARD_STORAGE })
         } finally {
             root.deleteRecursively()
             outDir.deleteRecursively()

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
@@ -109,6 +111,32 @@ fun MainScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    fun requiredRuntimeMediaPermissions(): Array<String> {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+                Manifest.permission.ACCESS_MEDIA_LOCATION
+            )
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO,
+                Manifest.permission.ACCESS_MEDIA_LOCATION
+            )
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> arrayOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.ACCESS_MEDIA_LOCATION
+            )
+            else -> arrayOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            )
+        }
+    }
+
     fun checkAllFilesPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
@@ -126,7 +154,7 @@ fun MainScreen(
         }
     }
 
-    val legacyPermissionLauncher = rememberLauncherForActivityResult(
+    val runtimeMediaLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         viewModel.updateStoragePermission(checkAllFilesPermission())
@@ -136,6 +164,12 @@ fun MainScreen(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         viewModel.updateStoragePermission(checkAllFilesPermission())
+    }
+
+    val safTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        viewModel.onSafTreeGranted(uri)
     }
 
     LaunchedEffect(Unit) {
@@ -153,7 +187,8 @@ fun MainScreen(
     }
 
     fun requestStorageAccess() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        runtimeMediaLauncher.launch(requiredRuntimeMediaPermissions())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
             try {
                 val intent = Intent(
                     Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
@@ -164,21 +199,19 @@ fun MainScreen(
                 val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
                 settingsLauncher.launch(fallback)
             }
-        } else {
-            val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-            } else {
-                arrayOf(
-                    Manifest.permission.READ_EXTERNAL_STORAGE,
-                    Manifest.permission.WRITE_EXTERNAL_STORAGE
-                )
-            }
-            legacyPermissionLauncher.launch(perms)
         }
     }
 
-    // Outer host records the entire dashboard (nebula + glass cards) for floating sheets to refract;
-    // Inner host records AnimatedObsidianNebula for the scrolling cards to refract.
+    fun requestSafAndroidDataOrSdTree() {
+        val initialUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:Android/data"
+            )
+        } else null
+        safTreeLauncher.launch(initialUri)
+    }
+
     LiquidGlassBackdropHost(
         modifier = modifier.fillMaxSize(),
         backdropContent = {
@@ -191,6 +224,7 @@ fun MainScreen(
                     ShredDashboardContent(
                         state = state,
                         onRequestStorageAccess = ::requestStorageAccess,
+                        onRequestSafTree = ::requestSafAndroidDataOrSdTree,
                         onOpenOpticsLab = { viewModel.setOpticsLabOpen(true) },
                         onOpenAbout = { viewModel.setAboutOpen(true) },
                         onPulseScan = viewModel::runPulseScanAll,
@@ -251,6 +285,7 @@ fun MainScreen(
 private fun ShredDashboardContent(
     state: ShredUiState,
     onRequestStorageAccess: () -> Unit,
+    onRequestSafTree: () -> Unit,
     onOpenOpticsLab: () -> Unit,
     onOpenAbout: () -> Unit,
     onPulseScan: () -> Unit,
@@ -273,6 +308,7 @@ private fun ShredDashboardContent(
         topBar = {
             ShredTopBar(
                 hasPermission = state.hasStoragePermission,
+                volumesCount = state.storageTelemetry.mountedVolumesCount,
                 onOpenAbout = onOpenAbout,
                 onOpenOpticsLab = onOpenOpticsLab
             )
@@ -326,12 +362,13 @@ private fun ShredDashboardContent(
                     }
                 }
 
-                if (!state.hasStoragePermission) {
-                    PermissionOnboardingCard(
-                        glassState = glass,
-                        onGrantAccess = onRequestStorageAccess
-                    )
-                }
+                PermissionOnboardingCard(
+                    hasAllFilesPermission = state.hasStoragePermission,
+                    safTreeCount = state.safTreeCount,
+                    glassState = glass,
+                    onGrantAccess = onRequestStorageAccess,
+                    onGrantSafTree = onRequestSafTree
+                )
 
                 StoragePulseGauge(
                     telemetry = state.storageTelemetry,
@@ -375,6 +412,7 @@ private fun ShredDashboardContent(
 @Composable
 private fun ShredTopBar(
     hasPermission: Boolean,
+    volumesCount: Int,
     onOpenAbout: () -> Unit,
     onOpenOpticsLab: () -> Unit
 ) {
@@ -404,7 +442,7 @@ private fun ShredTopBar(
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = if (hasPermission) "RAW I/O" else "LIMITED",
+                        text = if (hasPermission) "FULL I/O · ${volumesCount}V" else "LIMITED",
                         style = MaterialTheme.typography.labelSmall,
                         color = if (hasPermission) ElectricCyan else WarningAmber
                     )
@@ -465,12 +503,16 @@ private fun ShredTopBar(
 
 @Composable
 private fun PermissionOnboardingCard(
+    hasAllFilesPermission: Boolean,
+    safTreeCount: Int,
     glassState: LiquidGlassState,
-    onGrantAccess: () -> Unit
+    onGrantAccess: () -> Unit,
+    onGrantSafTree: () -> Unit
 ) {
+    val accent = if (hasAllFilesPermission) ElectricCyan else WarningAmber
     LiquidGlassSurface(
         state = glassState,
-        accentColor = WarningAmber,
+        accentColor = accent,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("permission_onboarding_card")
@@ -486,53 +528,85 @@ private fun PermissionOnboardingCard(
                     modifier = Modifier
                         .size(40.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(WarningAmber.copy(alpha = 0.16f)),
+                        .background(accent.copy(alpha = 0.16f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.LockOpen,
+                        imageVector = if (hasAllFilesPermission) Icons.Rounded.VerifiedUser else Icons.Rounded.LockOpen,
                         contentDescription = null,
-                        tint = WarningAmber
+                        tint = accent
                     )
                 }
                 Spacer(modifier = Modifier.width(12.dp))
                 Column {
                     Text(
-                        text = stringResource(R.string.storage_access_required),
+                        text = if (hasAllFilesPermission) {
+                            "Unrestricted Storage Active"
+                        } else {
+                            stringResource(R.string.storage_access_required)
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         color = InkPrimary
                     )
                     Text(
-                        text = "MANAGE_EXTERNAL_STORAGE · Sideload Mode",
+                        text = if (hasAllFilesPermission) {
+                            "All volumes unlocked · $safTreeCount SAF tree(s) linked"
+                        } else {
+                            "MANAGE_EXTERNAL_STORAGE + Media + SAF Tree"
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = WarningAmber
+                        color = accent
                     )
                 }
             }
-            Text(
-                text = stringResource(R.string.storage_access_rationale),
-                style = MaterialTheme.typography.bodyMedium,
-                color = InkSecondary
-            )
-            Button(
-                onClick = onGrantAccess,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = WarningAmber,
-                    contentColor = ObsidianDeep
-                ),
+
+            if (!hasAllFilesPermission) {
+                Text(
+                    text = stringResource(R.string.storage_access_rationale),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkSecondary
+                )
+                Button(
+                    onClick = onGrantAccess,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = WarningAmber,
+                        contentColor = ObsidianDeep
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("grant_storage_permission_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.VerifiedUser,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.grant_storage_access),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = onGrantSafTree,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
-                    .testTag("grant_storage_permission_button")
+                    .testTag("grant_saf_tree_button")
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.VerifiedUser,
+                    imageVector = Icons.Rounded.CreateNewFolder,
                     contentDescription = null,
+                    tint = ElectricCyan,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = stringResource(R.string.grant_storage_access),
+                    text = "Unlock Protected Folder (Android/data or SD)",
+                    color = ElectricCyan,
                     style = MaterialTheme.typography.labelLarge
                 )
             }
@@ -591,7 +665,7 @@ private fun ThumbnailShredderCard(
                             color = InkPrimary
                         )
                         Text(
-                            text = ".thumbnails · .thumbdata* · gallery caches",
+                            text = "Unlimited-depth scan across all mounted volumes",
                             style = MaterialTheme.typography.labelSmall,
                             color = ElectricCyan
                         )
@@ -599,7 +673,6 @@ private fun ThumbnailShredderCard(
                 }
             }
 
-            // Military Zero-Fill Toggle
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -645,10 +718,9 @@ private fun ThumbnailShredderCard(
                 )
             }
 
-            // Telemetry summary
             Text(
                 text = when {
-                    state.isScanningThumbs -> "Scanning /storage/emulated/0 for thumbnail artifacts..."
+                    state.isScanningThumbs -> "Scanning every storage volume at full depth..."
                     state.thumbItems.isNotEmpty() ->
                         "${state.thumbItems.size} thumbnail artifacts (${formatBytes(state.thumbTotalBytes)}) ready to shred"
                     state.thumbScanComplete -> "Clean — 0 thumbnail cache artifacts detected"
@@ -804,7 +876,7 @@ private fun CacheJunkSweeperCard(
 
             Text(
                 text = when {
-                    state.isScanningJunk -> "Sweeping storage trees for residual junk & empty directories..."
+                    state.isScanningJunk -> "Sweeping every directory across all storage roots..."
                     state.filteredJunkItems.isNotEmpty() ->
                         "${state.filteredJunkItems.size} selected items (${formatBytes(state.filteredJunkTotalBytes)})"
                     state.junkScanComplete -> "No residual junk matching active filters"
@@ -911,12 +983,12 @@ private fun DeepPhotoRecoveryCard(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column {
                     Text(
-                        text = "Deep Photo Recovery",
+                        text = "Exhaustive File & Photo Carving",
                         style = MaterialTheme.typography.titleMedium,
                         color = InkPrimary
                     )
                     Text(
-                        text = "Magic Bytes Carving (JPEG/PNG/WEBP > 15KB) · .Trash",
+                        text = "Inspects EVERY file on all volumes (zero exclusions)",
                         style = MaterialTheme.typography.labelSmall,
                         color = WarningAmber
                     )
@@ -931,7 +1003,7 @@ private fun DeepPhotoRecoveryCard(
                         modifier = Modifier.fillMaxWidth()
                     )
                     Text(
-                        text = "Scanned ${state.recoveryDirsScanned} dirs · ${state.recoverablePhotos.size} found",
+                        text = "Scanned ${state.recoveryFilesScanned} files across ${state.recoveryDirsScanned} dirs · ${state.recoverablePhotos.size} found",
                         style = MaterialTheme.typography.labelSmall,
                         color = WarningAmber
                     )
@@ -958,11 +1030,11 @@ private fun DeepPhotoRecoveryCard(
                 Text(
                     text = when {
                         state.recoverablePhotos.isNotEmpty() ->
-                            "Located ${state.recoverablePhotos.size} recoverable photos across trash, caches & carved sectors"
+                            "Inspected ${state.recoveryFilesScanned} files · Located ${state.recoverablePhotos.size} images across trash, caches & carved sectors"
                         state.recoveryScanComplete ->
-                            "Deep carve complete across ${state.recoveryDirsScanned} directories — 0 recoverable photos found"
+                            "Exhaustive scan complete (${state.recoveryFilesScanned} files across ${state.recoveryDirsScanned} dirs) — 0 images found"
                         else ->
-                            "Asynchronously carves JPEG (FF D8 FF), PNG, and WEBP headers from hidden trash & extensionless files"
+                            "Scans literally every file on internal storage, SD/OTG mounts, and granted SAF folders for JPEG/PNG/WEBP magic bytes"
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = InkSecondary
@@ -982,7 +1054,7 @@ private fun DeepPhotoRecoveryCard(
                         .testTag("start_deep_recovery_button")
                 ) {
                     Text(
-                        text = if (state.isScanningRecovery) "Carving..." else "Deep Carve Scan",
+                        text = if (state.isScanningRecovery) "Carving..." else "Scan All Files",
                         color = WarningAmber
                     )
                 }

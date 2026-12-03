@@ -2,6 +2,8 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -38,6 +40,7 @@ data class ShredUiState(
     val isOpticsLabOpen: Boolean = false,
     val isAboutOpen: Boolean = false,
     val hasStoragePermission: Boolean = false,
+    val safTreeCount: Int = 0,
     val storageTelemetry: DeviceStorageTelemetry = DeviceStorageTelemetry(),
     val militaryShredEnabled: Boolean = true,
 
@@ -62,6 +65,7 @@ data class ShredUiState(
     // Deep Photo Recovery
     val isScanningRecovery: Boolean = false,
     val recoveryDirsScanned: Int = 0,
+    val recoveryFilesScanned: Int = 0,
     val recoveryCurrentPath: String = "",
     val recoverablePhotos: List<RecoverablePhoto> = emptyList(),
     val selectedRecoveryPaths: Set<String> = emptySet(),
@@ -87,9 +91,10 @@ data class ShredUiState(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val secureShredder = SecureShredder()
-    private val scannerEngine = StorageScannerEngine()
-    private val recoveryEngine = PhotoRecoveryEngine()
+    private val appContext: Context = application.applicationContext
+    private val secureShredder = SecureShredder(rootsProvider = { StoragePaths.allStorageRoots(appContext) })
+    private val scannerEngine = StorageScannerEngine(rootsProvider = { StoragePaths.allStorageRoots(appContext) })
+    private val recoveryEngine = PhotoRecoveryEngine(rootsProvider = { StoragePaths.allStorageRoots(appContext) })
 
     private val _uiState = MutableStateFlow(ShredUiState())
     val uiState: StateFlow<ShredUiState> = _uiState.asStateFlow()
@@ -100,6 +105,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         loadSavedOptics()
         refreshTelemetry()
+        refreshSafTreeCount()
     }
 
     private object OpticsKeys {
@@ -118,7 +124,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadSavedOptics() {
         viewModelScope.launch {
             try {
-                val prefs = getApplication<Application>().opticsDataStore.data.first()
+                val prefs = appContext.opticsDataStore.data.first()
                 val def = LiquidGlassState.Default
                 val restored = LiquidGlassState(
                     cornerRadiusDp = prefs[OpticsKeys.CORNER_RADIUS] ?: def.cornerRadiusDp,
@@ -142,7 +148,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         persistOpticsJob?.cancel()
         persistOpticsJob = viewModelScope.launch {
             try {
-                getApplication<Application>().opticsDataStore.edit { prefs ->
+                appContext.opticsDataStore.edit { prefs ->
                     prefs[OpticsKeys.CORNER_RADIUS] = state.cornerRadiusDp
                     prefs[OpticsKeys.BLUR_RADIUS] = state.blurRadiusDp
                     prefs[OpticsKeys.REFRACTION] = state.refractionStrength
@@ -187,17 +193,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(statusBannerMessage = null) }
     }
 
+    fun onSafTreeGranted(uri: Uri?) {
+        if (uri == null) return
+        try {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            appContext.contentResolver.takePersistableUriPermission(uri, flags)
+        } catch (_: SecurityException) {
+            try {
+                appContext.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+        }
+        refreshSafTreeCount()
+        _uiState.update {
+            it.copy(statusBannerMessage = "Deep folder tree granted for full-device scanning")
+        }
+    }
+
+    private fun refreshSafTreeCount() {
+        val count = appContext.contentResolver.persistedUriPermissions.count { it.isReadPermission }
+        _uiState.update { it.copy(safTreeCount = count) }
+    }
+
+    private fun persistedSafTreeUris(): List<Uri> {
+        return appContext.contentResolver.persistedUriPermissions
+            .filter { it.isReadPermission }
+            .map { it.uri }
+    }
+
     fun updateStoragePermission(granted: Boolean) {
         val previouslyGranted = _uiState.value.hasStoragePermission
         _uiState.update { it.copy(hasStoragePermission = granted) }
         refreshTelemetry()
+        refreshSafTreeCount()
         if (granted && !previouslyGranted) {
             runPulseScanAll()
         }
     }
 
     fun refreshTelemetry() {
-        val telemetry = StoragePaths.readStorageTelemetry()
+        val telemetry = StoragePaths.readStorageTelemetry(appContext)
         _uiState.update { it.copy(storageTelemetry = telemetry) }
     }
 
@@ -322,7 +360,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.installedApps.isEmpty() && !_uiState.value.isLoadingApps) {
             viewModelScope.launch {
                 _uiState.update { it.copy(isLoadingApps = true) }
-                val apps = scannerEngine.loadInstalledApps(getApplication())
+                val apps = scannerEngine.loadInstalledApps(appContext)
                 _uiState.update {
                     it.copy(
                         isLoadingApps = false,
@@ -339,19 +377,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startDeepPhotoRecoveryScan() {
         recoveryJob?.cancel()
+        val safTrees = persistedSafTreeUris()
         recoveryJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isScanningRecovery = true,
                     recoveryScanComplete = false,
                     recoveryDirsScanned = 0,
+                    recoveryFilesScanned = 0,
                     recoveryCurrentPath = "",
                     recoverablePhotos = emptyList(),
                     selectedRecoveryPaths = emptySet(),
                     restoreProgress = null
                 )
             }
-            recoveryEngine.scanRecoverablePhotos()
+            recoveryEngine.scanRecoverablePhotos(context = appContext, safTreeUris = safTrees)
                 .catch { e ->
                     _uiState.update {
                         it.copy(
@@ -366,6 +406,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _uiState.update {
                                 it.copy(
                                     recoveryDirsScanned = event.scannedDirectories,
+                                    recoveryFilesScanned = event.scannedFiles,
                                     recoveryCurrentPath = event.currentPath,
                                     recoverablePhotos = event.discovered
                                 )
@@ -377,12 +418,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     isScanningRecovery = false,
                                     recoveryScanComplete = true,
                                     recoveryDirsScanned = event.scannedDirectories,
+                                    recoveryFilesScanned = event.scannedFiles,
                                     recoverablePhotos = event.discovered,
                                     selectedRecoveryPaths = event.discovered.map { p -> p.path }.toSet(),
                                     statusBannerMessage = if (event.discovered.isNotEmpty()) {
-                                        "Carved & located ${event.discovered.size} recoverable photos"
+                                        "Scanned ${event.scannedFiles} files across ${event.scannedDirectories} dirs — found ${event.discovered.size} images"
                                     } else {
-                                        "Deep carve complete — no hidden or trashed photos found"
+                                        "Scanned ${event.scannedFiles} files — no recoverable images found"
                                     }
                                 )
                             }
@@ -410,15 +452,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setAllPhotosSelected(selectAll: Boolean) {
+    fun setAllPhotosSelected(selectAll: Boolean, visiblePaths: List<String>? = null) {
         _uiState.update { state ->
-            state.copy(
-                selectedRecoveryPaths = if (selectAll) {
-                    state.recoverablePhotos.map { it.path }.toSet()
-                } else {
-                    emptySet()
-                }
-            )
+            val targetPaths = visiblePaths ?: state.recoverablePhotos.map { it.path }
+            val next = state.selectedRecoveryPaths.toMutableSet()
+            if (selectAll) {
+                next.addAll(targetPaths)
+            } else {
+                next.removeAll(targetPaths.toSet())
+            }
+            state.copy(selectedRecoveryPaths = next)
         }
     }
 
@@ -429,7 +472,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             _uiState.update { it.copy(isRestoringPhotos = true) }
-            recoveryEngine.restorePhotos(getApplication(), toRestore)
+            recoveryEngine.restorePhotos(appContext, toRestore)
                 .catch { e ->
                     _uiState.update {
                         it.copy(
