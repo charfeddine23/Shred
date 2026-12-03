@@ -49,13 +49,11 @@ jobs:
           CUR_NAME=${CUR_NAME:-1.0.0}
           APP_NAME=${APP_NAME:-Shred}
 
-          # Normalize CUR_NAME to 1.x.x
           IFS='.' read -r MAJOR MINOR PATCH <<< "$CUR_NAME"
           MAJOR=${MAJOR:-1}
           MINOR=${MINOR:-0}
           PATCH=${PATCH:-0}
 
-          # Ensure patch also stays ahead of any existing release tag (v1.x.x)
           LATEST_TAG=$(gh release list --limit 20 --json tagName --jq '.[].tagName' 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)
           if [ -n "$LATEST_TAG" ]; then
             IFS='.' read -r T_MAJ T_MIN T_PAT <<< "${LATEST_TAG#v}"
@@ -79,31 +77,45 @@ jobs:
           echo "tag_name=${NEW_TAG}" >> "$GITHUB_OUTPUT"
           echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Decode Release Keystore from Secrets
+      - name: Prepare Signing Keystore (Release Secret or Repo Fallback)
+        id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "ERROR: KEYSTORE_BASE64 secret is not configured."
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "${{ github.workspace }}/my-upload-key.jks"
+            echo "gradle_task=assembleRelease" >> "$GITHUB_OUTPUT"
+            echo "source_apk=app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=Custom Release Keystore (upload)" >> "$GITHUB_OUTPUT"
+          elif [ -f "${{ github.workspace }}/debug.keystore.base64" ]; then
+            echo "::warning::KEYSTORE_BASE64/STORE_PASSWORD/KEY_PASSWORD secrets not set; using fixed repository debug.keystore for consistent signing."
+            tr -d '\n\r ' < "${{ github.workspace }}/debug.keystore.base64" | base64 --decode > "${{ github.workspace }}/debug.keystore"
+            echo "gradle_task=assembleDebug" >> "$GITHUB_OUTPUT"
+            echo "source_apk=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=Fixed Repository Keystore (debugConfig)" >> "$GITHUB_OUTPUT"
+          else
+            echo "ERROR: Neither KEYSTORE_BASE64 secret nor debug.keystore.base64 was found."
             exit 1
           fi
-          echo "$KEYSTORE_BASE64" | tr -d '\n' | base64 --decode > "${{ github.workspace }}/my-upload-key.jks"
 
       - name: Grant execute permission for Gradle wrapper
         run: chmod +x ./gradlew
 
-      - name: Build signed Release APK
+      - name: Build signed APK
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew assembleRelease --no-daemon
+        run: ./gradlew ${{ steps.signing.outputs.gradle_task }} --no-daemon
 
-      - name: Rename Release APK to [app_name].v1.x.x.apk
+      - name: Rename APK to [app_name].v1.x.x.apk
         id: artifact
         run: |
-          INPUT_APK="app/build/outputs/apk/release/app-release.apk"
-          OUTPUT_APK="app/build/outputs/apk/release/${{ steps.version.outputs.apk_filename }}"
+          INPUT_APK="${{ steps.signing.outputs.source_apk }}"
+          OUTPUT_DIR="$(dirname "$INPUT_APK")"
+          OUTPUT_APK="${OUTPUT_DIR}/${{ steps.version.outputs.apk_filename }}"
           mv "$INPUT_APK" "$OUTPUT_APK"
           echo "apk_path=${OUTPUT_APK}" >> "$GITHUB_OUTPUT"
 
@@ -124,9 +136,9 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag_name }}
           name: ${{ steps.version.outputs.tag_name }}
           body: |
-            Automated signed release for **Shred** (`${{ steps.version.outputs.tag_name }}`, build `${{ steps.version.outputs.version_code }}`).
+            Automated signed build for **Shred** (`${{ steps.version.outputs.tag_name }}`, build `${{ steps.version.outputs.version_code }}`).
             - Package ID: `com.aistudio.shred.kxmpzq`
-            - Signed with permanent release keystore (`upload` alias) for direct in-place updates without uninstalling.
+            - Signing: `${{ steps.signing.outputs.signing_mode }}` (supports direct in-place updates over builds with the same key).
           files: ${{ steps.artifact.outputs.apk_path }}
           draft: false
           prerelease: false
@@ -154,6 +166,6 @@ jobs:
             gh api -X DELETE "repos/${{ github.repository }}/actions/runs/${run_id}" || true
           done
 
-      - name: Clean up decoded Keystore
+      - name: Clean up temporary Keystore files
         if: always()
-        run: rm -f "${{ github.workspace }}/my-upload-key.jks"
+        run: rm -f "${{ github.workspace }}/my-upload-key.jks" "${{ github.workspace }}/debug.keystore"
